@@ -1,6 +1,7 @@
 use c2pa::{Builder, Reader, Result as C2paResult, Signer};
 use std::io::Cursor;
 
+use crate::adjustments::Adjustments;
 use crate::watermark;
 
 /// IPTC term asserting the image came off a physical capture device.
@@ -54,11 +55,20 @@ fn capture_manifest_json() -> String {
 }
 
 /// The shared photo's manifest: opened from the signed capture (its parent
-/// ingredient), then the brand mark placed into it (a component ingredient)
-/// by this Lambda.
+/// ingredient), then — if the user edited it — its colours adjusted, then the
+/// brand mark placed into it (a component ingredient), all by this Lambda.
 /// The capture's own `c2pa.created`/`digitalCapture` claim travels inside
 /// the ingredient, so a C2PA reader shows the whole chain.
-fn watermarked_manifest_json() -> String {
+///
+/// An unedited photo (`adjustments` at identity) gets exactly the manifest it
+/// always has: no `c2pa.color_adjustments` claiming an edit that changed
+/// nothing.
+fn watermarked_manifest_json(adjustments: &Adjustments) -> String {
+    let color_adjustments = if adjustments.is_identity() {
+        String::new()
+    } else {
+        color_adjustments_action_json(adjustments)
+    };
     format!(
         r#"{{
   "claim_version": 2,
@@ -75,7 +85,7 @@ fn watermarked_manifest_json() -> String {
           {{
             "action": "c2pa.opened",
             "parameters": {{ "ingredientIds": ["{CAPTURE_INGREDIENT_LABEL}"] }}
-          }},
+          }},{color_adjustments}
           {{
             "action": "c2pa.placed",
             "parameters": {{ "ingredientIds": ["{BRAND_MARK_INGREDIENT_LABEL}"] }},
@@ -87,6 +97,29 @@ fn watermarked_manifest_json() -> String {
   ]
 }}"#
     )
+}
+
+/// Parameter key carrying the values of a `c2pa.color_adjustments` action.
+/// Namespaced, as C2PA asks of parameters it doesn't define itself. The
+/// values are the app's ruler ticks, −100 to 100 — see `adjustments.rs`.
+const ADJUSTMENTS_PARAMETER: &str = "com.thehumaninternet.adjustments";
+
+/// The `c2pa.color_adjustments` action, trailing comma included, for
+/// [`watermarked_manifest_json`]: every adjustment the user made, by name and
+/// value, in the parameters, and a readable summary in the description.
+fn color_adjustments_action_json(adjustments: &Adjustments) -> String {
+    let values: serde_json::Map<String, serde_json::Value> = adjustments
+        .named()
+        .iter()
+        .filter(|(_, v)| *v != 0)
+        .map(|(name, v)| (name.to_string(), serde_json::Value::from(*v)))
+        .collect();
+    let action = serde_json::json!({
+        "action": "c2pa.color_adjustments",
+        "parameters": { ADJUSTMENTS_PARAMETER: values },
+        "description": adjustments.description(),
+    });
+    format!("\n          {action},")
 }
 
 /// The brand mark's own manifest, so that as an ingredient it carries
@@ -177,11 +210,42 @@ pub fn sign_watermarked(signed_capture: &[u8], signer: &dyn Signer) -> anyhow::R
 /// those bytes never left this Lambda, so reading them back would prove
 /// nothing. Blocking, like `sign_capture`.
 pub fn watermark_signed_capture(signed_capture: &[u8], signer: &dyn Signer) -> anyhow::Result<Vec<u8>> {
-    let capture = watermark::decode_capture(signed_capture)?;
+    render_photo(signed_capture, &Adjustments::default(), signer)
+}
+
+/// The `/edit` route: makes the shared photo again from its signed capture,
+/// with the user's colour adjustments applied before the mark goes in, and
+/// signs it with the capture as its parent ingredient — the same chain as an
+/// unedited photo, plus a `c2pa.color_adjustments` action naming every value.
+///
+/// Always from the capture, never from the photo being replaced: an edit is
+/// the whole set of adjustments relative to what the camera took (as Photos
+/// keeps them), so editing twice doesn't stack, and the mark is drawn once,
+/// crisp, over the edited pixels rather than adjusted along with them.
+///
+/// Refuses input with no C2PA manifest, like `/watermark`: the capture comes
+/// from `photo-originals` over the network, so it's read back to be sure it
+/// is one. Blocking, like `sign_capture`.
+pub fn edit_signed_capture(
+    signed_capture: &[u8],
+    adjustments: &Adjustments,
+    signer: &dyn Signer,
+) -> anyhow::Result<Vec<u8>> {
+    adjustments.validate()?;
+    Reader::default()
+        .with_stream("image/jpeg", Cursor::new(signed_capture))
+        .map_err(|e| anyhow::anyhow!("input is not a signed capture: {e}"))?;
+    render_photo(signed_capture, adjustments, signer)
+}
+
+/// The capture, adjusted (a no-op at identity), marked, and signed.
+fn render_photo(signed_capture: &[u8], adjustments: &Adjustments, signer: &dyn Signer) -> anyhow::Result<Vec<u8>> {
+    let mut capture = watermark::decode_capture(signed_capture)?;
+    adjustments.apply(&mut capture.rgb);
     let watermark::Watermarked { jpeg: watermarked, mark_png, mark_thumbnail_jpeg } =
         watermark::watermark(capture)?;
 
-    let mut builder = Builder::default().with_definition(watermarked_manifest_json())?;
+    let mut builder = Builder::default().with_definition(watermarked_manifest_json(adjustments))?;
     builder.add_ingredient_from_stream(
         format!(
             r#"{{ "title": "the-human-internet-capture.jpg", "relationship": "parentOf", "label": "{CAPTURE_INGREDIENT_LABEL}" }}"#
@@ -408,6 +472,65 @@ mod tests {
         let carried_actions = actions(&photo_report["manifests"][original_label]);
         assert_eq!(carried_actions[0]["action"], "c2pa.created");
         assert_eq!(carried_actions[0]["digitalSourceType"], DIGITAL_CAPTURE_URI);
+    }
+
+    #[test]
+    fn an_edited_photo_records_its_adjustments_between_opening_and_the_mark() {
+        let signer = test_signer();
+        let original = sign_capture(&capture_jpeg(), signer.as_ref()).unwrap();
+        let adjustments = Adjustments { exposure: 20, contrast: -5, ..Default::default() };
+        let edited = edit_signed_capture(&original, &adjustments, signer.as_ref()).unwrap();
+
+        let report = read(&edited);
+        assert_eq!(unexpected_failures(&report), Vec::<String>::new(), "{report:#}");
+        let manifest = active_manifest(&report);
+        let actions = actions(manifest);
+        let names: Vec<&str> = actions.iter().map(|a| a["action"].as_str().unwrap()).collect();
+        assert_eq!(names, ["c2pa.opened", "c2pa.color_adjustments", "c2pa.placed"]);
+        assert_eq!(
+            actions[1]["parameters"][ADJUSTMENTS_PARAMETER],
+            serde_json::json!({ "exposure": 20, "contrast": -5 })
+        );
+        assert_eq!(actions[1]["description"], "Exposure +20, Contrast -5");
+
+        // Still descended from the very capture, not from an earlier photo.
+        let ingredients = manifest["ingredients"].as_array().unwrap();
+        assert_eq!(ingredients[0]["relationship"], "parentOf");
+        assert_eq!(ingredients[0]["active_manifest"], report_label(&original));
+
+        // And the edit is in the pixels: brighter than the unedited photo.
+        let unedited = watermark_signed_capture(&original, signer.as_ref()).unwrap();
+        let luma = |jpeg: &[u8]| -> u64 {
+            image::load_from_memory(jpeg).unwrap().into_luma8().pixels().map(|p| p.0[0] as u64).sum()
+        };
+        assert!(luma(&edited) > luma(&unedited));
+    }
+
+    #[test]
+    fn an_edit_back_to_nothing_is_signed_as_unedited() {
+        let signer = test_signer();
+        let original = sign_capture(&capture_jpeg(), signer.as_ref()).unwrap();
+        let reverted = edit_signed_capture(&original, &Adjustments::default(), signer.as_ref()).unwrap();
+        let report = read(&reverted);
+        let names: Vec<String> = actions(active_manifest(&report))
+            .iter()
+            .map(|a| a["action"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["c2pa.opened", "c2pa.placed"]);
+    }
+
+    #[test]
+    fn editing_refuses_an_unsigned_capture_and_bad_values() {
+        let signer = test_signer();
+        let err = edit_signed_capture(&capture_jpeg(), &Adjustments::default(), signer.as_ref()).unwrap_err();
+        assert!(err.to_string().contains("not a signed capture"), "{err}");
+        let original = sign_capture(&capture_jpeg(), signer.as_ref()).unwrap();
+        let too_far = Adjustments { saturation: 150, ..Default::default() };
+        assert!(edit_signed_capture(&original, &too_far, signer.as_ref()).is_err());
+    }
+
+    fn report_label(jpeg: &[u8]) -> Value {
+        read(jpeg)["active_manifest"].clone()
     }
 
     #[test]

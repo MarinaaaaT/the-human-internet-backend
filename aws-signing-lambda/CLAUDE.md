@@ -70,6 +70,18 @@ non-technical process — see the app repo's `CLAUDE.md` Known Gap #1).
     `x-signing-route: pipeline`: the Lambda before routing ignored the path
     and signed everything as a capture, which would have returned an
     *unwatermarked* photo for the app to publish.
+- **`POST /edit`** (added 2026-12-08): a user's edit from the app. Body
+  `{source_url, dest_url, adjustments}` over the Storage hand-off only —
+  `source_url` is a read link to the photo's signed capture in
+  `photo-originals` (same project host, same `HANDOFF_STORAGE_HOST` check).
+  Refuses an unsigned capture and out-of-range or unknown adjustments
+  (`deny_unknown_fields`), applies the adjustments (`src/adjustments.rs`),
+  watermarks, and signs with the capture as `parentOf`:
+  `c2pa.opened` → `c2pa.color_adjustments` → `c2pa.placed`
+  (`manifest::edit_signed_capture`). Unedited photos still get exactly the
+  manifest they always did. **`adjustments.rs` is mirrored by the app's
+  `PhotoAdjustments.swift`**, which previews the same matrix live; both
+  sides pin the same test vector.
 - `src/manifest.rs` — both manifests, hand-written JSON rather than typed
   assertion structs, because c2pa-rs's v2 actions assertion wants camelCase
   `digitalSourceType` and the typed builders don't reliably produce that.
@@ -196,7 +208,7 @@ through the app (every iOS upload takes the pipeline) — `sign-photo` should lo
 check the photo's manifest, its mark, and its object in `photo-originals`.
 Deploy history: 2026-09-25 `sha256:d572c32…` (server-side
 watermark); 2026-10-10 `sha256:6c22a64…` (fingerprint mark, adaptive
-black/white); 2026-10-11 `sha256:276cf97…` (ingredient thumbnails, `c2pa.placed`). Rollback from that one: `sha256:ad52a1f…`. 2026-10-11 `sha256:eb7a099…` (mark ingredient as drawn, JPEG thumbnail); rollback `sha256:276cf97…`. 2026-10-11 `sha256:ac3c4a6…` (ECR tag `2363eab`, the third that day; deployed but not recorded here at the time). 2026-10-14 `sha256:aafdb44…` (`35385c9`, the `/pipeline` route); rollback `sha256:ac3c4a6…`.
+black/white); 2026-10-11 `sha256:276cf97…` (ingredient thumbnails, `c2pa.placed`). Rollback from that one: `sha256:ad52a1f…`. 2026-10-11 `sha256:eb7a099…` (mark ingredient as drawn, JPEG thumbnail); rollback `sha256:276cf97…`. 2026-10-11 `sha256:ac3c4a6…` (ECR tag `2363eab`, the third that day; deployed but not recorded here at the time). 2026-10-14 `sha256:aafdb44…` (`35385c9`, the `/pipeline` route); rollback `sha256:ac3c4a6…`. After the photo-editing PR merges: the `/edit` route, deployed from that merge commit; rollback `sha256:aafdb44…`. It adds a route and changes nothing `/pipeline`, `/capture` or `/watermark` produce, so it can go out before the `sign-photo` that calls it.
 
 **Build straight to `$REPO:$TAG`, never via a `latest` tag.** A failed build
 produces no image but leaves an old `latest` in place, and on 2026-10-11 a

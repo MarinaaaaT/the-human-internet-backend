@@ -1,3 +1,4 @@
+mod adjustments;
 mod handoff;
 mod kms_signer;
 mod manifest;
@@ -19,7 +20,7 @@ const CERT_CHAIN_PARAM: &str = "/c2pa/cert-chain";
 /// supabase/functions/sign-photo/index.ts), using a KMS-held key that never
 /// leaves AWS. See aws-signing-lambda/README.md for provisioning.
 ///
-/// Three routes (see `Route`):
+/// Four routes (see `Route`):
 /// - `POST /pipeline` — the whole capture pipeline in one call: sign the raw
 ///   capture as a `digitalCapture` (the original), then burn the brand mark
 ///   into it and sign that with the original as its parent ingredient (the
@@ -30,6 +31,10 @@ const CERT_CHAIN_PARAM: &str = "/c2pa/cert-chain";
 /// - `POST /watermark` — step two: the body must be a capture already
 ///   signed by `/capture`; returns it with the brand mark burned in, signed
 ///   with the capture as its parent ingredient.
+/// - `POST /edit` — a user's edit: the photo made again from its signed
+///   capture (`photo-originals`), with their colour adjustments applied
+///   before the mark, signed with the capture as its parent ingredient and a
+///   `c2pa.color_adjustments` action. Only with the Storage hand-off.
 ///
 /// Every success names the route that actually ran in `x-signing-route`, so
 /// `sign-photo` can refuse a `/watermark` answered by a Lambda that predates
@@ -104,6 +109,16 @@ async fn handle(req: Request, key: SigningKey) -> Result<Response<Body>, Error> 
         }
         return pipeline(&body, key).await;
     }
+    if route == Route::Edit {
+        if !uses_storage {
+            return Ok(Response::builder().status(400).body(Body::Text(format!(
+                "/edit takes its capture by the storage hand-off ({}: {})",
+                handoff::TRANSPORT_HEADER,
+                handoff::STORAGE_TRANSPORT
+            )))?);
+        }
+        return edit(&body, key).await;
+    }
     if !uses_storage {
         let signed = sign(route, body, &key).await?;
         return Ok(Response::builder()
@@ -149,6 +164,24 @@ async fn pipeline(body: &[u8], key: SigningKey) -> Result<Response<Body>, Error>
     handoff_answer(Route::Pipeline, &handoff::PipelineResponse { original, photo })
 }
 
+/// `/edit`: download the signed capture, adjust, mark and sign it, upload the
+/// photo.
+async fn edit(body: &[u8], key: SigningKey) -> Result<Response<Body>, Error> {
+    let allowed_host = std::env::var(handoff::ALLOWED_HOST_ENV).ok();
+    let request = match handoff::EditRequest::parse(body, allowed_host.as_deref()) {
+        Ok(request) => request,
+        Err(error) => return refuse_handoff(error),
+    };
+    let client = handoff::client()?;
+    let signed_capture = handoff::fetch_source(&client, &request.source_url).await?;
+    let adjustments = request.adjustments;
+    let photo = key
+        .run(move |signer| manifest::edit_signed_capture(&signed_capture, &adjustments, signer))
+        .await?;
+    let stored = handoff::store_result(&client, &request.dest_url, photo).await?;
+    handoff_answer(Route::Edit, &stored)
+}
+
 /// A hand-off body this Lambda won't act on: a 400, logged.
 fn refuse_handoff(error: anyhow::Error) -> Result<Response<Body>, Error> {
     tracing::warn!(error = %format!("{error:#}"), "refused a storage hand-off");
@@ -174,6 +207,7 @@ async fn sign(route: Route, image_data: Vec<u8>, key: &SigningKey) -> anyhow::Re
         Route::Capture => Ok(manifest::sign_capture(&image_data, signer)?),
         Route::Watermark => manifest::sign_watermarked(&image_data, signer),
         Route::Pipeline => anyhow::bail!("/pipeline has two outputs; see `pipeline`"),
+        Route::Edit => anyhow::bail!("/edit takes adjustments; see `edit`"),
     })
     .await
 }
@@ -211,6 +245,7 @@ enum Route {
     Capture,
     Watermark,
     Pipeline,
+    Edit,
 }
 
 impl Route {
@@ -224,6 +259,7 @@ impl Route {
             "" => Some(Route::Capture),
             "/watermark" => Some(Route::Watermark),
             "/pipeline" => Some(Route::Pipeline),
+            "/edit" => Some(Route::Edit),
             _ => None,
         }
     }
@@ -233,6 +269,7 @@ impl Route {
             Route::Capture => "capture",
             Route::Watermark => "watermark",
             Route::Pipeline => "pipeline",
+            Route::Edit => "edit",
         }
     }
 }
@@ -253,6 +290,8 @@ mod tests {
         assert_eq!(Route::for_path("/sign"), None);
         assert_eq!(Route::for_path("/watermark/extra"), None);
         assert_eq!(Route::for_path("/pipeline/extra"), None);
+        assert_eq!(Route::for_path("/edit"), Some(Route::Edit));
+        assert_eq!(Route::for_path("/edit/extra"), None);
     }
 
     #[test]
@@ -260,5 +299,6 @@ mod tests {
         assert_eq!(Route::Capture.name(), "capture");
         assert_eq!(Route::Watermark.name(), "watermark");
         assert_eq!(Route::Pipeline.name(), "pipeline");
+        assert_eq!(Route::Edit.name(), "edit");
     }
 }

@@ -86,6 +86,32 @@ pub struct PipelineResponse {
     pub photo: HandoffResponse,
 }
 
+/// `/edit`'s body: the signed capture to download (a link into
+/// `photo-originals`, the one place this Lambda reads from outside
+/// `signing-handoff` — still on the project's host, still read-only), an
+/// upload link for the edited photo, and the adjustments to make.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditRequest {
+    pub source_url: String,
+    pub dest_url: String,
+    pub adjustments: crate::adjustments::Adjustments,
+}
+
+impl EditRequest {
+    /// Parses the JSON body, checks both links point at `allowed_host` over
+    /// HTTPS and nowhere else, and that every adjustment is in range.
+    pub fn parse(body: &[u8], allowed_host: Option<&str>) -> Result<EditRequest> {
+        let allowed_host = require_allowed_host(allowed_host)?;
+        let request: EditRequest = serde_json::from_slice(body)
+            .context("edit body is not {source_url, dest_url, adjustments}")?;
+        check_url(&request.source_url, allowed_host).context("source_url")?;
+        check_url(&request.dest_url, allowed_host).context("dest_url")?;
+        request.adjustments.validate()?;
+        Ok(request)
+    }
+}
+
 impl HandoffRequest {
     /// Parses the JSON body and checks both links point at `allowed_host`
     /// over HTTPS, and nowhere else.
@@ -218,6 +244,23 @@ mod tests {
         let request = HandoffRequest::parse(&body(&ok_source(), &ok_dest()), Some(HOST)).unwrap();
         assert!(request.source_url.contains("/object/sign/"));
         assert!(request.dest_url.contains("/object/upload/sign/"));
+    }
+
+    #[test]
+    fn an_edit_carries_its_adjustments_and_the_same_link_checks() {
+        let edit = |source: &str, adjustments: serde_json::Value| {
+            serde_json::json!({ "source_url": source, "dest_url": ok_dest(), "adjustments": adjustments })
+                .to_string()
+                .into_bytes()
+        };
+        let request = EditRequest::parse(&edit(&ok_source(), serde_json::json!({ "contrast": 12 })), Some(HOST)).unwrap();
+        assert_eq!(request.adjustments.contrast, 12);
+
+        // Out of range, unknown, or pointed somewhere else: refused.
+        assert!(EditRequest::parse(&edit(&ok_source(), serde_json::json!({ "contrast": 101 })), Some(HOST)).is_err());
+        assert!(EditRequest::parse(&edit(&ok_source(), serde_json::json!({ "clarity": 1 })), Some(HOST)).is_err());
+        assert!(EditRequest::parse(&edit("https://evil.example/x", serde_json::json!({})), Some(HOST)).is_err());
+        assert!(EditRequest::parse(&edit(&ok_source(), serde_json::json!({})), None).is_err());
     }
 
     #[test]
