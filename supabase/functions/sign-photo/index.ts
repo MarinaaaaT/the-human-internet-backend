@@ -41,6 +41,16 @@
 // as-is — the legacy path every build predating this still uses, sending
 // bytes it watermarked itself.
 //
+// **Edit pipeline** (`X-Edit-Pipeline: adjust-v1`): the body is JSON —
+// `{ photo_id, adjustments }`, see `_shared/editRequest.ts` — not a photo.
+// The user edited a photo in the app; the Lambda (`/edit`) makes it again
+// from its signed capture in `photo-originals`, with the colour adjustments
+// applied before the mark, and signs it with the capture as its parent
+// ingredient and a `c2pa.color_adjustments` action naming every value. The
+// edited photo is returned for the app to upload, with the header echoed.
+// The capture's path is derived from the caller and the photo id, never read
+// from the `photos` row, which its owner can write.
+//
 // **Storage hand-off.** Photos reach the Lambda as short-lived signed links,
 // not request bodies: a Function URL caps each request and response at 6MB
 // after base64 (~4.5MB of JPEG), and a detailed capture is bigger — it was
@@ -63,6 +73,7 @@ import { SignatureV4 } from "npm:@aws-sdk/signature-v4@3";
 import { HttpRequest } from "npm:@aws-sdk/protocol-http@3";
 import { Sha256 } from "npm:@aws-crypto/sha256-js@5";
 import { AppAttestError, fromBase64, verifyAssertion } from "../_shared/appAttest.ts";
+import { parseEditRequest } from "../_shared/editRequest.ts";
 import {
   decodeIntegrityToken,
   evaluateVerdict,
@@ -86,6 +97,13 @@ const PLAY_INTEGRITY_HEADER = "X-Play-Integrity-Token";
 /// must never upload as the shared photo).
 const PIPELINE_HEADER = "X-Capture-Pipeline";
 const CAPTURE_PIPELINE = "server-watermark-v1";
+
+/// Opts a request into the edit pipeline, and is echoed on the response so
+/// the app can tell a backend that made the edit from one that predates it
+/// (and would have tried to sign the JSON body as a photo). Mirrored in the
+/// app's `RemotePhotoSigner.editPipelineHeader`.
+const EDIT_PIPELINE_HEADER = "X-Edit-Pipeline";
+const EDIT_PIPELINE = "adjust-v1";
 
 /// Private bucket holding each signed capture — the ingredient of the photo
 /// that's shared. Owner-readable, written only here with the service role.
@@ -149,6 +167,10 @@ Deno.serve(async (req) => {
     const refusal = await checkAppAttest(req, imageData, user.id);
     if (refusal) return refusal;
 
+    if (req.headers.get(EDIT_PIPELINE_HEADER) === EDIT_PIPELINE) {
+      return await signEdit(imageData, user.id);
+    }
+
     const photoID = req.headers.get("X-Photo-Id")?.toLowerCase();
     if (req.headers.get(PIPELINE_HEADER) === CAPTURE_PIPELINE) {
       if (!photoID || !UUID_PATTERN.test(photoID)) {
@@ -204,6 +226,66 @@ async function signCapturePipeline(
   return new Response(watermarked, {
     headers: { "Content-Type": "image/jpeg", [PIPELINE_HEADER]: CAPTURE_PIPELINE },
   });
+}
+
+/// The edit pipeline: `body` is the edit request (already attested). The
+/// Lambda is sent a download link for the photo's signed capture, straight
+/// from `photo-originals` — read-only, minutes long, on the project's own
+/// host like every hand-off link — an upload link for the edited photo in
+/// `signing-handoff`, and the adjustments. The photo is fetched, checked
+/// against the SHA-256 the Lambda reports, and returned.
+///
+/// 400 for a body that isn't an edit request; 404 `no_original` for a photo
+/// with no signed capture (taken with Photo Fingerprint off, on the demo
+/// account, or before server-side watermarking), which the app doesn't offer
+/// to edit; 502 `edit_unavailable` from a Lambda that predates `/edit`.
+async function signEdit(body: Uint8Array, userID: string): Promise<Response> {
+  const request = parseEditRequest(body);
+  if (!request) return jsonError(400, "Not an edit request", "invalid_edit");
+
+  // Derived from the caller, so it can only ever be one of their own.
+  const originalPath = `${userID}/${request.photoID}.jpg`;
+  const { data: source, error: sourceError } = await supabaseAdmin.storage
+    .from(ORIGINALS_BUCKET)
+    .createSignedUrl(originalPath, HANDOFF_LINK_SECONDS);
+  if (sourceError || !source) {
+    console.warn("No signed capture to edit", { path: originalPath, error: sourceError?.message });
+    return jsonError(404, "This photo has no original to edit", "no_original");
+  }
+
+  const callID = crypto.randomUUID();
+  const outputPath = `${callID}/edit-out.jpg`;
+  try {
+    const { data: dest, error: destError } = await supabaseAdmin.storage
+      .from(HANDOFF_BUCKET)
+      .createSignedUploadUrl(outputPath);
+    if (destError || !dest) throw destError ?? new Error("no upload link");
+
+    const lambdaResponse = await postToLambda("edit", {
+      source_url: source.signedUrl,
+      dest_url: dest.signedUrl,
+      adjustments: request.adjustments,
+    });
+    if (lambdaResponse.status === 404) {
+      await lambdaResponse.body?.cancel();
+      console.error("Signing Lambda has no /edit route yet");
+      return jsonError(502, "Signing failed", "edit_unavailable");
+    }
+    // A Lambda that ran anything but `edit` didn't make this photo.
+    if (!(await isUsableAnswer(lambdaResponse, "edit", { requireRouteConfirmation: true }))) {
+      return signingFailed();
+    }
+    const reported = await lambdaResponse.json() as Reported;
+    const photo = await fetchOutput(outputPath, reported, "/edit output");
+    if (!photo) return signingFailed();
+    console.log("Signed an edit", { photo: request.photoID, adjustments: request.adjustments });
+
+    return new Response(photo, {
+      headers: { "Content-Type": "image/jpeg", [EDIT_PIPELINE_HEADER]: EDIT_PIPELINE },
+    });
+  } finally {
+    cleanUpLater(callID, [outputPath]);
+  }
 }
 
 /// What `invokePipeline` returns for a Lambda that predates `/pipeline`.
@@ -410,7 +492,7 @@ async function stageHandoff(
 
 /// POSTs `links` to the Lambda's `route` as JSON, SigV4-signed, over the
 /// storage transport.
-async function postToLambda(route: string, links: Record<string, string>): Promise<Response> {
+async function postToLambda(route: string, links: Record<string, unknown>): Promise<Response> {
   const requestBody = JSON.stringify(links);
   const base = new URL(LAMBDA_FUNCTION_URL);
   const url = new URL(base.pathname.replace(/\/*$/, "/") + route, base);
@@ -522,6 +604,13 @@ async function settleBoth<A, B>(a: Promise<A>, b: Promise<B>): Promise<[A, B]> {
 
 function toHex(buffer: ArrayBuffer): string {
   return Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function jsonError(status: number, error: string, code: string): Response {
+  return new Response(JSON.stringify({ error, code }), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 function signingFailed(): Response {
